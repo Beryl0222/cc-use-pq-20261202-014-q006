@@ -1,4 +1,5 @@
-import { type Capture, type Kind, type Profile, kinds, integer, reject, toMillis } from './contracts.js';
+import { type CalibrationSpan, type Capture, type Kind, type Profile, kinds, integer, reject, toMillis } from './contracts.js';
+import { applyBackground, laneBackground, type LearnedNoise, type NoiseSummary } from './noise.js';
 import { assemble, blocks, hash, type Coverage, type LaneData } from './samples.js';
 import { computeTile, correlate, newCounters, templateRadius, type KernelCounters } from './kernel.js';
 import { Detector, type DetectorMetrics, type Peak } from './events.js';
@@ -37,6 +38,9 @@ export interface Analysis {
   duplicatePackets: string[];
   options: Options;
   estimatedPeakTileBytes: number;
+  noise: NoiseSummary | null;
+  /** Per-lane frames whose reference model was learned; never the analysed capture. */
+  calibration: CalibrationSpan[];
   lanes: LaneRun[];
   counts: Record<Outcome, number>;
 }
@@ -74,7 +78,8 @@ export function effectiveBlock(frames: number, channels: number, radius: number,
   return left;
 }
 
-function runOperator(lane: LaneData, kind: Kind, frames: number, profile: Profile, options: Options): OperatorRun {
+function runOperator(lane: LaneData, kind: Kind, frames: number, profile: Profile, options: Options,
+                     background: Set<string>): OperatorRun {
   const template = profile.templates[kind];
   const radius = templateRadius(template);
   const blockSize = effectiveBlock(frames, template.channels.length, radius, options);
@@ -88,7 +93,7 @@ function runOperator(lane: LaneData, kind: Kind, frames: number, profile: Profil
   });
   let blockCount = 0;
   for (const block of blocks(frames, blockSize, radius)) {
-    const tile = computeTile(lane, block, template, kernel);
+    const tile = computeTile(lane, block, template, kernel, background);
     detector.consume(tile);
     blockCount++;
   }
@@ -111,6 +116,16 @@ function emptyCounts(): Analysis['counts'] {
   };
 }
 
+export function modelHash(analysis: Pick<Analysis, 'noise'>): string | null {
+  return analysis.noise?.hash ?? null;
+}
+
+export function analysisDigest(captureHash: string, profileHash: string, result: object,
+                               noise: string | null): string {
+  return hash({ capture: captureHash, profile: profileHash, result,
+    ...(noise === null ? {} : { noise }) });
+}
+
 export function semanticResult(lanes: LaneRun[]): object {
   return lanes.map(lane => ({
     id: lane.id,
@@ -122,15 +137,39 @@ export function semanticResult(lanes: LaneRun[]): object {
   }));
 }
 
-export function analyze(capture: Capture, profile: Profile, raw: Partial<Options> = {}): Analysis {
+function calibrationSpans(learned: LearnedNoise | null): CalibrationSpan[] {
+  if (!learned) {
+    return [];
+  }
+  const reference = learned.reference;
+  return learned.summary.lanes.map(lane => ({
+    lane: lane.lane,
+    channels: lane.channels.map(channel => channel.channel),
+    qualified: lane.status === 'qualified',
+    ranges: (reference.get(lane.lane) ?? [])
+      .filter(segment => !segment.manualTest)
+      .map(segment => ({ start: segment.start, end: segment.end })),
+    frames: lane.frames,
+  }));
+}
+
+export function analyze(capture: Capture, profile: Profile, raw: Partial<Options> = {},
+                        learned: LearnedNoise | null = null): Analysis {
   const options = readOptions(raw);
   const prepared = assemble(capture, profile);
+  if (profile.noise && !learned) {
+    reject('noise', '标定启用了噪声校正，但未提供参考包');
+  }
   const counts = emptyCounts();
   let estimatedPeakTileBytes = 0;
   const lanes = prepared.lanes.map((lane, index) => {
+    const background = learned ? laneBackground(learned, lane.id) : null;
+    applyBackground(lane, background);
+    const learnedChannels = background?.status === 'qualified'
+      ? new Set(background.channels.keys()) : new Set<string>();
     const operators = {
-      touch: runOperator(lane, 'touch', prepared.frames, profile, options),
-      launch: runOperator(lane, 'launch', prepared.frames, profile, options),
+      touch: runOperator(lane, 'touch', prepared.frames, profile, options, learnedChannels),
+      launch: runOperator(lane, 'launch', prepared.frames, profile, options, learnedChannels),
     };
     const exchanges = assignExchanges(capture.meet.lanes[index].finishWindows,
       operators.touch.peaks, operators.launch.peaks, profile);
@@ -156,7 +195,8 @@ export function analyze(capture: Capture, profile: Profile, raw: Partial<Options
     return { id: lane.id, coverage: lane.coverage, packets: lane.packets, operators, exchanges, unused };
   });
   const profileHash = hash(profile);
-  const analysisHash = hash({ capture: prepared.captureHash, profile: profileHash, result: semanticResult(lanes) });
+  const analysisHash = analysisDigest(prepared.captureHash, profileHash, semanticResult(lanes),
+    learned ? learned.summary.hash : null);
   return {
     version: 1,
     meet: capture.meet.id,
@@ -169,17 +209,25 @@ export function analyze(capture: Capture, profile: Profile, raw: Partial<Options
     duplicatePackets: prepared.duplicatePackets,
     options,
     estimatedPeakTileBytes,
+    noise: learned ? learned.summary : null,
+    calibration: calibrationSpans(learned),
     lanes,
     counts,
   };
 }
 
-export function examine(capture: Capture, profile: Profile, laneId: string, kind: Kind, frame: number) {
+export function examine(capture: Capture, profile: Profile, laneId: string, kind: Kind, frame: number,
+                        learned: LearnedNoise | null = null) {
   const assembled = assemble(capture, profile);
   const lane = assembled.lanes.find(item => item.id === laneId);
   if (!lane) {
     reject('lane', '泳道未登记');
   }
+  if (profile.noise && !learned) {
+    reject('noise', '标定启用了噪声校正，但未提供参考包');
+  }
+  const background = learned ? laneBackground(learned, lane.id) : null;
+  applyBackground(lane, background);
   integer(frame,'frame',0,assembled.frames - 1);
   const template = profile.templates[kind];
   const radius = templateRadius(template);
@@ -204,6 +252,17 @@ export function examine(capture: Capture, profile: Profile, laneId: string, kind
           template: channel.taps[index],
           valid: plane.mask[originalFrame] === 1,
           sample: plane.mask[originalFrame] === 1 ? plane.values[originalFrame] : null,
+        };
+      }),
+      originalSamples: Array.from({ length: channel.taps.length }, (_, index) => {
+        const originalFrame = frame + index - (channel.taps.length >> 1);
+        const usable = plane.mask[originalFrame] === 1;
+        return {
+          frame: originalFrame,
+          original: usable ? lane.original.get(channel.id)![originalFrame] : null,
+          raw: usable ? lane.raw.get(channel.id)![originalFrame] : null,
+          noise: usable && background?.status === 'qualified'
+            ? lane.corrections.get(channel.id)?.[originalFrame] ?? 0 : null,
         };
       }),
     };

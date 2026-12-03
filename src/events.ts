@@ -13,6 +13,8 @@ export interface Peak {
   coverage: number;
   channels: string[];
   boundary: Boundary;
+  /** Only residual background supported this candidate. */
+  background?: boolean;
 }
 
 export interface DetectorMetrics {
@@ -29,6 +31,7 @@ interface OpenPeak {
   score: number;
   coverage: number;
   support: number;
+  background: boolean;
 }
 
 function stronger(left: Peak, right: Peak): Peak {
@@ -61,10 +64,24 @@ export class Detector {
 
   private flush(frame: number): void {
     if (this.pending && frame - this.pending.end >= this.gate.refractory) {
+      // A candidate whose only support is residual background is held back
+      // over the wider background spacing before it can look like a real hit.
+      const reached = frame - this.pending.end >= this.backgroundSpacing();
+      if (this.isBackground(this.pending) && !reached) {
+        return;
+      }
       this.output(this.pending);
       this.metrics.accepted++;
       this.pending = null;
     }
+  }
+
+  private backgroundSpacing(): number {
+    return this.gate.backgroundRefractory ?? this.gate.refractory;
+  }
+
+  private isBackground(peak: Peak): boolean {
+    return peak.background === true;
   }
 
   private finishPeak(end: number, boundary: Boundary): void {
@@ -95,6 +112,9 @@ export class Detector {
       channels: supportingChannels(this.template, peak.support),
       boundary,
     };
+    if (peak.background) {
+      event.background = true;
+    }
     if (!this.pending || event.start - this.pending.end >= this.gate.refractory) {
       this.flush(event.start);
       this.pending = event;
@@ -106,7 +126,8 @@ export class Detector {
     }
   }
 
-  private frame(index: number, state: number, score: number, coverage: number, support: number): void {
+  private frame(index: number, state: number, score: number, coverage: number, support: number,
+                background = false): void {
     if (this.current === null) {
       this.flush(index);
     }
@@ -130,7 +151,7 @@ export class Detector {
     }
     if (!this.current) {
       if (score >= this.gate.enter) {
-        this.current = { start: index, center: index, score, coverage, support };
+        this.current = { start: index, center: index, score, coverage, support, background };
       }
       return;
     }
@@ -139,6 +160,7 @@ export class Detector {
       this.current.score = score;
       this.current.coverage = coverage;
       this.current.support = support;
+      this.current.background = background;
     }
   }
 
@@ -150,7 +172,7 @@ export class Detector {
     }
     for (let offset = 0; offset < length; offset++) {
       this.frame(tile.start + offset, tile.state[offset], tile.scores[offset],
-        tile.coverage[offset], tile.support[offset]);
+        tile.coverage[offset], tile.support[offset], tile.background?.[offset] === 1);
     }
     this.next = tile.end;
   }

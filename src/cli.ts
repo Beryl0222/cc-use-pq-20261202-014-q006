@@ -3,21 +3,27 @@ import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { analyze, examine, type Options } from './analysis.js';
-import { InputError, type Kind, parseCapture, parseProfile, reject } from './contracts.js';
+import {
+  InputError, type Capture, type Kind, type Packet, type Profile, type Scalar,
+  parseCapture, parseProfile, reject,
+} from './contracts.js';
 import { Journal } from './journal.js';
-import { changedExchanges, checkReferences, readReferences } from './reference.js';
+import { annotationCoverage, changedExchanges, checkReferences, readReferences } from './reference.js';
 import { acquisitionHealth, evidenceView, nearby, timelineCsv } from './report.js';
 import { readCalibrationPack, perLaneErrors, sweep } from './calibration.js';
 import { operatorDistribution } from './distribution.js';
-import { syntheticMeet, synthProfile } from './synthetic.js';
+import { learnNoise, readNoisePack, type LearnedNoise } from './noise.js';
+import { noisyMeet, noiseProfile, syntheticMeet, synthProfile } from './synthetic.js';
 
 const commands={
-  analyze:'--profile FILE --capture FILE [--block SIZE --budget BYTES]',
-  inspect:'--profile FILE --capture FILE --lane ID --kind touch|launch --frame N',
+  analyze:'--profile FILE --capture FILE [--noise FILE --reference ID --block SIZE --budget BYTES]',
+  inspect:'--profile FILE --capture FILE --lane ID --kind touch|launch --frame N [--noise FILE --reference ID]',
+  calibration:'--profile FILE --capture FILE [--noise FILE --reference ID]',
+  noise:'--profile FILE --capture FILE --pack FILE [--reference ID]',
   distribution:'--profile FILE --capture FILE --lane ID --kind touch|launch --start N --end N [--bins N]',
-  assess:'--profile FILE --capture FILE --references FILE [--tolerance N]',
+  assess:'--profile FILE --capture FILE --references FILE [--noise FILE --reference ID --tolerance N]',
   calibrate:'--pack FILE [--tolerance N]',
-  archive:'--profile FILE --capture FILE --journal FILE --run ID',
+  archive:'--profile FILE --capture FILE --journal FILE --run ID [--noise FILE --reference ID]',
   list:'--journal FILE [--meet ID]',
   show:'--journal FILE --run ID [--lane ID]',
   health:'--journal FILE --run ID',
@@ -102,6 +108,23 @@ function inputs(args:Arguments) {
   return {profile,capture};
 }
 
+function noiseInputs(args:Arguments): {profile:Profile; capture:Capture; learned:LearnedNoise|null} {
+  const {profile,capture}=inputs(args);
+  const path=args.take('--noise','');
+  if (!path) {
+    if (profile.noise) {
+      reject('--noise','标定启用了噪声校正，分析需要参考包');
+    }
+    return {profile,capture,learned:null};
+  }
+  if (!profile.noise) {
+    reject('--noise','标定未启用噪声校正');
+  }
+  const reference=args.take('--reference',profile.noise.reference);
+  const pack=readNoisePack(file(path),profile,capture.meet);
+  return {profile,capture,learned:learnNoise(pack,{...profile,noise:{...profile.noise,reference}},capture.meet)};
+}
+
 function options(args:Arguments):Partial<Options> {
   return {
     blockSize:args.optionalInt('--block'),
@@ -114,6 +137,86 @@ function kind(value:string):Kind {
     reject('--kind','只支持 touch 或 launch');
   }
   return value;
+}
+
+/** Re-split the same reference samples at new boundaries and reverse transport order. */
+function reblocked(packets:Packet[], frames:number):Packet[] {
+  const lanes=new Map<string,Record<string,Scalar[]>>();
+  for (const packet of packets) {
+    const values=lanes.get(packet.lane)??{};
+    lanes.set(packet.lane,values);
+    for (const [channel,samples] of Object.entries(packet.samples)) {
+      const target=values[channel]??=new Array<Scalar>(frames).fill(null);
+      for (const [offset,value] of samples.entries()) {
+        target[packet.start+offset]=value;
+      }
+    }
+  }
+  const cuts=[0,Math.floor(frames/3),Math.floor(2*frames/3),frames];
+  const output:Packet[]=[];
+  for (const [lane,channels] of lanes) {
+    for (let index=1; index<cuts.length; index++) {
+      const start=cuts[index-1];
+      const end=cuts[index];
+      output.push({
+        id:'resplit-'+lane+'-'+index,
+        lane,
+        start,
+        end,
+        samples:Object.fromEntries(Object.entries(channels).map(([channel,values])=>
+          [channel,values.slice(start,end)])),
+      });
+    }
+  }
+  return output.reverse();
+}
+
+/** Acceptance scenario for optional noise calibration. */
+function calibrationDemo(legacyProfile:Profile) {
+  const profile=noiseProfile();
+  const {capture,references,referencesA,referencesB}=noisyMeet(profile);
+  const off=analyze(capture,legacyProfile,{blockSize:17});
+  const pack=readNoisePack({id:referencesA.id,references:[{...referencesA,id:referencesA.reference}]},profile,capture.meet);
+  const first=learnNoise(pack,profile,capture.meet);
+  const on=analyze(capture,profile,{blockSize:17},first);
+  // The same samples are re-split at new boundaries and transported in reverse.
+  const shuffled={
+    id:referencesA.id,
+    references:[{...referencesA,id:referencesA.reference,packets:reblocked(referencesA.packets,170).reverse()}],
+  };
+  const second=learnNoise(readNoisePack(shuffled,profile,capture.meet),profile,capture.meet);
+  const again=analyze(capture,profile,{blockSize:131},second);
+  assert.equal(first.summary.hash,second.summary.hash);
+  assert.equal(on.analysisHash,again.analysisHash);
+  // An independent reference set completes the short lane.
+  const completed=readNoisePack({id:referencesB.id,references:[{...referencesB,id:referencesB.reference}]},profile,capture.meet);
+  const third=learnNoise(completed,profile,capture.meet);
+  const all=analyze(capture,profile,{blockSize:17},third);
+  const full=analyze(capture,profile,{blockSize:17},first);
+  const comparison=sweep(capture,[legacyProfile,profile],references,0,{blockSize:17},
+    {id:referencesA.id,references:[{...referencesA,id:referencesA.reference}]},profile);
+  const detail=examine(capture,profile,'lane-1','touch',60,first);
+  const rawDetail=examine(capture,legacyProfile,'lane-1','touch',60);
+  return {
+    rawDetections:off.counts,
+    correctedDetections:on.counts,
+    firstReference:first.summary.lanes.map(lane=>({
+      lane:lane.lane,status:lane.status,period:lane.period,reasons:lane.reasons,
+      segments:lane.segments,excluded:lane.excluded.map(item=>item.id),
+    })),
+    independentReference:third.summary.lanes.map(lane=>({
+      lane:lane.lane,status:lane.status,period:lane.period,segments:lane.segments,
+    })),
+    completedDetections:all.counts,
+    coverage:comparison.trials.find(trial=>trial.profile===legacyProfile.id)!.coverage,
+    commonWindows:comparison.commonWindows,
+    ineligible:comparison.trials.find(trial=>trial.profile===legacyProfile.id)!.quality.ineligible,
+    first:checkReferences(full,references,0),
+    completed:checkReferences(all,references,0),
+    singleFrame:{rawScore:rawDetail.score,correctedScore:detail.score,
+      removed:detail.channels.map(channel=>({channel:channel.id,
+        samples:channel.originalSamples.map(sample=>[sample.frame,+(sample.noise??0).toFixed(3)])}))},
+  };
 }
 
 function demo() {
@@ -145,6 +248,7 @@ function demo() {
       templates:{...profile.templates,touch:{...profile.templates.touch,minCoverage:.85}}});
     const calibrated=sweep(capture,[profile,lessStrict],references,0,{blockSize:19});
     assert.equal(calibrated.selectedProfile,'relay-tolerate-one-gap');
+    const noisy=calibrationDemo(profile);
     return {
       meet:compact.meet,
       stableAcrossTiles:compact.analysisHash===whole.analysisHash,
@@ -153,6 +257,7 @@ function demo() {
       referenceErrors:perLaneErrors(quality),
       preferredProfile:calibrated.selectedProfile,
       archiveRecovered:new Journal(path).list().length===1,
+      noiseCalibration:noisy,
     };
   } finally {
     rmSync(directory,{recursive:true,force:true});
@@ -171,18 +276,18 @@ export function run(raw:string[]):unknown {
   }
   switch (args.command as Command) {
     case 'analyze': {
-      const {profile,capture}=inputs(args);
+      const {profile,capture,learned}=noiseInputs(args);
       const settings=options(args);
       args.done();
-      return analyze(capture,profile,settings);
+      return analyze(capture,profile,settings,learned);
     }
     case 'inspect': {
-      const {profile,capture}=inputs(args);
+      const {profile,capture,learned}=noiseInputs(args);
       const lane=args.take('--lane');
       const operator=kind(args.take('--kind'));
       const frame=args.number('--frame');
       args.done();
-      return examine(capture,profile,lane,operator,frame);
+      return examine(capture,profile,lane,operator,frame,learned);
     }
     case 'distribution': {
       const {profile,capture}=inputs(args);
@@ -196,12 +301,12 @@ export function run(raw:string[]):unknown {
       return operatorDistribution(capture,profile,lane,operator,start,end,bins,settings);
     }
     case 'assess': {
-      const {profile,capture}=inputs(args);
+      const {profile,capture,learned}=noiseInputs(args);
       const references=file(args.take('--references'));
       const tolerance=args.optionalInt('--tolerance',2)!;
       const settings=options(args);
       args.done();
-      const report=analyze(capture,profile,settings);
+      const report=analyze(capture,profile,settings,learned);
       return checkReferences(report,readReferences(references,report),tolerance);
     }
     case 'calibrate': {
@@ -211,15 +316,37 @@ export function run(raw:string[]):unknown {
       const tolerance=args.optionalInt('--tolerance',2)!;
       const settings=options(args);
       args.done();
-      return sweep(capture,profiles,pack.references,tolerance,settings);
+      return sweep(capture,profiles,pack.references,tolerance,settings,pack.noise,
+        profiles.find(profile => profile.noise) ?? profiles[0]);
+    }
+    case 'calibration': {
+      const {profile,capture,learned}=noiseInputs(args);
+      const references=file(args.take('--references'));
+      const tolerance=args.optionalInt('--tolerance',2)!;
+      const settings=options(args);
+      args.done();
+      const report=analyze(capture,profile,settings,learned);
+      const refs=readReferences(references,report);
+      return {quality:checkReferences(report,refs,tolerance),coverage:annotationCoverage(report,refs)};
+    }
+    case 'noise': {
+      const {profile,capture}=inputs(args);
+      if (!profile.noise) {
+        reject('--profile','标定未启用噪声校正');
+      }
+      const path=args.take('--pack');
+      const reference=args.take('--reference',profile.noise.reference);
+      args.done();
+      const pack=readNoisePack(file(path),profile,capture.meet);
+      return learnNoise(pack,profile,capture.meet,{...profile.noise,reference}).summary;
     }
     case 'archive': {
-      const {profile,capture}=inputs(args);
+      const {profile,capture,learned}=noiseInputs(args);
       const journal=new Journal(args.take('--journal'));
       const id=args.take('--run');
       const settings=options(args);
       args.done();
-      return journal.save(id,analyze(capture,profile,settings));
+      return journal.save(id,analyze(capture,profile,settings,learned));
     }
     case 'list': {
       const journal=new Journal(args.take('--journal'));

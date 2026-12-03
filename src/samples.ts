@@ -21,6 +21,12 @@ export interface Coverage {
 export interface LaneData {
   id: string;
   channels: Map<string, Plane>;
+  /** Engineering-unit waveform after optional noise correction. */
+  original: Map<string, Float64Array>;
+  /** Per-frame noise estimate removed from each channel; absent when correction is off. */
+  corrections: Map<string, Float64Array>;
+  /** Raw physical readings exactly as received, before gain and zero. */
+  raw: Map<string, Float64Array>;
   coverage: Coverage[];
   packets: string[];
 }
@@ -161,9 +167,20 @@ export function assemble(capture: Capture, profile: Profile): Assembled {
   const lanes = capture.meet.lanes.map(lane => {
     const workingLane = working.get(lane.id)!;
     const coverage = [...workingLane.data].map(([name, plane]) => measureCoverage(name, plane));
+    const original = new Map<string, Float64Array>();
+    const raw = new Map<string, Float64Array>();
+    const corrections = new Map<string, Float64Array>();
+    for (const [name, plane] of workingLane.data) {
+      original.set(name, plane.values.slice());
+      raw.set(name, workingLane.raw.get(name)!);
+      corrections.set(name, new Float64Array(capture.meet.frames));
+    }
     return {
       id: lane.id,
       channels: workingLane.data,
+      original,
+      corrections,
+      raw,
       coverage,
       packets: workingLane.packets,
     };

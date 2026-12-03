@@ -30,6 +30,17 @@ export interface Gate {
   minWidth: number;
   maxWidth: number;
   refractory: number;
+  /** Refractory for candidates supported only by residual background. */
+  backgroundRefractory?: number;
+}
+
+export interface NoiseConfig {
+  reference: string;
+  minSegments: number;
+  minFrames: number;
+  minPhaseCoverage: number;
+  minPeriodicity: number;
+  maxPeriod: number;
 }
 
 export interface Profile {
@@ -44,11 +55,21 @@ export interface Profile {
     preferredGap: number;
     earlyTolerance: number;
   };
+  noise?: NoiseConfig;
 }
 
 export interface Interval {
   start: number;
   end: number;
+}
+
+/** Frames carrying a learned reference background; only used when correction is on. */
+export interface CalibrationSpan {
+  lane: string;
+  channels: string[];
+  qualified: boolean;
+  ranges: Interval[];
+  frames: number;
 }
 
 export interface Window extends Interval {
@@ -192,13 +213,18 @@ function parseGate(raw: Record<string, unknown>, kind: Kind): Gate {
     reject(kind, '结束阈值必须小于进入阈值');
   }
   const minWidth = integer(raw.minWidth, kind + '.minWidth', 1, 1000);
-  return {
+  const gate: Gate = {
     enter,
     exit,
     minWidth,
     maxWidth: integer(raw.maxWidth, kind + '.maxWidth', minWidth, 1000),
     refractory: integer(raw.refractory, kind + '.refractory', 0, 5000),
   };
+  if (raw.backgroundRefractory !== undefined) {
+    gate.backgroundRefractory = integer(raw.backgroundRefractory,
+      kind + '.backgroundRefractory', gate.refractory, 5000);
+  }
+  return gate;
 }
 
 export function parseProfile(value: unknown): Profile {
@@ -210,7 +236,7 @@ export function parseProfile(value: unknown): Profile {
   const t = record(raw.timing, 'timing');
   const minimumGap = integer(t.minimumGap, 'minimumGap', -1000, 5000);
   const maximumGap = integer(t.maximumGap, 'maximumGap', minimumGap, 5000);
-  return {
+  const profile: Profile = {
     id: id(raw.id, 'profile.id'),
     frequency: integer(raw.frequency, 'frequency', 10, 10000),
     channels,
@@ -228,6 +254,22 @@ export function parseProfile(value: unknown): Profile {
       preferredGap: integer(t.preferredGap, 'preferredGap', minimumGap, maximumGap),
       earlyTolerance: integer(t.earlyTolerance, 'earlyTolerance', 0, 5000),
     },
+  };
+  if (raw.noise !== undefined && raw.noise !== null) {
+    profile.noise = parseNoise(raw.noise);
+  }
+  return profile;
+}
+
+function parseNoise(value: unknown): NoiseConfig {
+  const raw = record(value, 'noise');
+  return {
+    reference: id(raw.reference, 'noise.reference'),
+    minSegments: integer(raw.minSegments, 'noise.minSegments', 1, 100),
+    minFrames: integer(raw.minFrames, 'noise.minFrames', 1, 1000000),
+    minPhaseCoverage: number(raw.minPhaseCoverage, 'noise.minPhaseCoverage', 0.1, 1),
+    minPeriodicity: number(raw.minPeriodicity, 'noise.minPeriodicity', 0, 1),
+    maxPeriod: integer(raw.maxPeriod, 'noise.maxPeriod', 2, 1000),
   };
 }
 

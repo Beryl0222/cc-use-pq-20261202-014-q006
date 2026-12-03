@@ -35,6 +35,10 @@ export interface Quality {
   measured: number;
   meanError: number | null;
   maxError: number | null;
+  /** Lanes whose background was learned from qualified references. */
+  qualifiedLanes: string[];
+  /** References excluded because their lane had no qualified background. */
+  ineligible: { lane: string; window: string; reasons: string[] }[];
 }
 
 function entity(value: unknown, field: string): string {
@@ -103,6 +107,15 @@ function compareFrame(expected: number | null, observed: number | null, toleranc
 export function checkReferences(analysis: Analysis, refs: Reference[], framesTolerance: number): Quality {
   integer(framesTolerance,'tolerance',0,1000);
   const lanes = new Map(analysis.lanes.map(lane => [lane.id,lane]));
+  const qualified = new Set(analysis.noise
+    ? analysis.noise.lanes.filter(lane => lane.status === 'qualified').map(lane => lane.lane)
+    : []);
+  const reasons = new Map<string,string[]>();
+  if (analysis.noise) {
+    for (const lane of analysis.noise.lanes.filter(item => item.status !== 'qualified')) {
+      reasons.set(lane.lane,lane.reasons);
+    }
+  }
   const quality: Quality = {
     rows: [],
     framesTolerance,
@@ -113,6 +126,8 @@ export function checkReferences(analysis: Analysis, refs: Reference[], framesTol
     measured: 0,
     meanError: null,
     maxError: null,
+    qualifiedLanes: [...qualified].sort(),
+    ineligible: [],
   };
   let sum = 0;
   for (const ref of refs) {
@@ -120,6 +135,17 @@ export function checkReferences(analysis: Analysis, refs: Reference[], framesTol
     const exchange = lane?.exchanges.find(e => e.window===ref.window);
     if (!lane || !exchange) {
       reject(ref.lane + '/' + ref.window,'找不到当前对应窗口');
+    }
+    if (analysis.noise && !qualified.has(ref.lane)) {
+      // When a lane's background could not be learned, its readings are not a
+      // valid error sample for any profile under comparison. They are reported
+      // as ineligible, never as a missed real signal.
+      quality.ineligible.push({
+        lane: ref.lane,
+        window: ref.window,
+        reasons: reasons.get(ref.lane) ?? ['该泳道没有合格的噪声参考'],
+      });
+      continue;
     }
     const row = {
       lane: ref.lane,
@@ -154,6 +180,59 @@ export function checkReferences(analysis: Analysis, refs: Reference[], framesTol
   }
   quality.meanError = quality.measured ? sum / quality.measured : null;
   return quality;
+}
+
+export interface CoverageView {
+  lane: string;
+  window: string;
+  touch: number | null;
+  launch: number | null;
+  /** False when this window cannot take part in a cross-profile comparison. */
+  comparable: boolean;
+  reasons: string[];
+}
+
+function coverageReasons(analysis: Analysis, lane: string): string[] {
+  if (!analysis.noise) {
+    return [];
+  }
+  const noiseLane = analysis.noise.lanes.find(item => item.lane === lane);
+  if (!noiseLane) {
+    return ['参考包未覆盖该泳道'];
+  }
+  if (noiseLane.status !== 'qualified') {
+    return noiseLane.reasons;
+  }
+  return [];
+}
+
+/** Annotated windows and whether each can be compared, per profile. */
+export function annotationCoverage(analysis: Analysis, refs: Reference[]): CoverageView[] {
+  return refs.map(ref => {
+    const reasons = coverageReasons(analysis, ref.lane);
+    return {
+      lane: ref.lane,
+      window: ref.window,
+      touch: ref.touch,
+      launch: ref.launch,
+      comparable: reasons.length === 0,
+      reasons,
+    };
+  });
+}
+
+/** Windows every trial can compare on equal footing. */
+export function commonWindows(coverages: CoverageView[][]): { lane: string; window: string }[] {
+  if (!coverages.length) {
+    return [];
+  }
+  const first = coverages[0].filter(view => view.comparable).map(view => view.lane + '/' + view.window);
+  const shared = first.filter(key => coverages.every(views =>
+    views.some(view => view.comparable && view.lane + '/' + view.window === key)));
+  return shared.map(key => {
+    const [lane, window] = key.split('/');
+    return { lane, window };
+  }).sort((a, b) => a.lane.localeCompare(b.lane) || a.window.localeCompare(b.window));
 }
 
 interface Change {

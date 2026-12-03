@@ -4,7 +4,7 @@ import {
 } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { type Analysis, semanticResult } from './analysis.js';
+import { type Analysis, analysisDigest, modelHash, semanticResult } from './analysis.js';
 import { record, reject } from './contracts.js';
 import { hash, stable } from './samples.js';
 
@@ -38,7 +38,8 @@ function checkName(name: string): void {
 }
 
 function checkReport(report: Analysis): void {
-  const summary = hash({capture:report.captureHash,profile:report.profileHash,result:semanticResult(report.lanes)});
+  const summary=analysisDigest(report.captureHash,report.profileHash,semanticResult(report.lanes),
+    modelHash(report));
   if (report.version!==1 || report.analysisHash!==summary) {
     reject('archive','分析报告与记录的语义摘要不一致');
   }

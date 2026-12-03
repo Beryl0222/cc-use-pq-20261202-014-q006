@@ -29,6 +29,8 @@ export interface Response {
   score: number;
   coverage: number;
   support: number;
+  /** True when the only support is a channel known to carry learned background. */
+  background: boolean;
 }
 
 export interface Tile {
@@ -38,6 +40,7 @@ export interface Tile {
   coverage: Float32Array;
   support: Uint32Array;
   state: Uint8Array;
+  background: Uint8Array;
 }
 
 export function newCounters(): KernelCounters {
@@ -139,13 +142,15 @@ interface CompiledChannel {
 }
 
 function combine(channels: CompiledChannel[], frame: number, template: Template,
-                 counters: KernelCounters): Response {
+                 counters: KernelCounters, background: Set<string>): Response {
   let weight = 0;
   let weightedScore = 0;
   let weightedCoverage = 0;
   let accepted = 0;
   let missing = 0;
   let support = 0;
+  let supportWeight = 0;
+  let backgroundWeight = 0;
   for (const { config, input, bit } of channels) {
     const response = correlate(input, frame, config, template.minCoverage);
     if (response.state === SampleState.Missing) {
@@ -159,8 +164,13 @@ function combine(channels: CompiledChannel[], frame: number, template: Template,
     weightedScore += response.score * config.weight;
     weightedCoverage += response.coverage * config.weight;
     weight += config.weight;
+    supportWeight += config.weight;
+    if (background.has(config.id)) {
+      backgroundWeight += config.weight;
+    }
     counters.acceptedChannelWindows++;
   }
+  const onlyBackground = supportWeight > 0 && backgroundWeight === supportWeight;
   if (accepted < template.minChannels) {
     const unknown = accepted + missing >= template.minChannels;
     counters[unknown ? 'coverageRejected' : 'flatRejected']++;
@@ -169,6 +179,7 @@ function combine(channels: CompiledChannel[], frame: number, template: Template,
       score: 0,
       coverage: 0,
       support,
+      background: onlyBackground,
     };
   }
   counters.comparable++;
@@ -177,6 +188,7 @@ function combine(channels: CompiledChannel[], frame: number, template: Template,
     score: weightedScore / weight,
     coverage: weightedCoverage / weight,
     support,
+    background: onlyBackground,
   };
 }
 
@@ -193,10 +205,12 @@ function newTile(block: Block): Tile {
     coverage: new Float32Array(length),
     support: new Uint32Array(length),
     state: new Uint8Array(length),
+    background: new Uint8Array(length),
   };
 }
 
-export function computeTile(lane: LaneData, block: Block, template: Template, counters: KernelCounters): Tile {
+export function computeTile(lane: LaneData, block: Block, template: Template, counters: KernelCounters,
+                           background: Set<string> = new Set()): Tile {
   const views = template.channels.map((config, index) => ({
     config,
     input: slicePlane(lane.channels.get(config.id)!, block),
@@ -207,11 +221,12 @@ export function computeTile(lane: LaneData, block: Block, template: Template, co
   for (let frame = tile.start; frame < tile.end; frame++) {
     counters.positions++;
     const offset = frame - tile.start;
-    const response = combine(views, frame, template, counters);
+    const response = combine(views, frame, template, counters, background);
     tile.scores[offset] = response.score;
     tile.coverage[offset] = response.coverage;
     tile.support[offset] = response.support;
     tile.state[offset] = response.state;
+    tile.background[offset] = response.background ? 1 : 0;
   }
   return tile;
 }

@@ -27,6 +27,7 @@ function tile(start:number,frames:ResponseFrame[]): Tile {
     state:Uint8Array.from(frames,x=>x.state),
     coverage:Float32Array.from(frames,x=>x.coverage),
     support:Uint32Array.from(frames,x=>x.support),
+    background:new Uint8Array(frames.length),
   };
 }
 function makeDetector(overrides:Partial<Gate>={}) {
